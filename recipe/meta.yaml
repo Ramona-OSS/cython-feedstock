@@ -1,5 +1,5 @@
 {% set version = "3.3.2" %}
-{% set build_number = 0 %}
+{% set build_number = 1 %}
 {% if use_noarch == "True" %}
 {%   set build_num = build_number + 100 %}
 {% endif %}
@@ -12,11 +12,15 @@ package:
 source:
   url: https://github.com/cython/cython/archive/refs/tags/{{ version }}.tar.gz
   sha256: cb33c0a2a163cf95e30fcaeb4956fc155f7138423c6888ea439c0c587a8f3af1
+  patches:
+    - pep695-type-parameters.patch
 
 build:
   number: {{ build_number }}
   skip: true  # [use_noarch and not linux64]
   skip: true  # [use_noarch and not is_python_min]
+  skip: true  # [not (linux64 or win64 or (osx and arm64))]
+  skip: true  # [py < 314 or is_freethreading]
   noarch: python  # [use_noarch]
   force_use_keys:
     - python
@@ -55,10 +59,15 @@ test:
     # See also https://github.com/conda-forge/conda-forge.github.io/pull/2387
     # - python {{ python_min }}    # [use_noarch]
     - setuptools
+    - {{ compiler('c') }}  # [linux]
   commands:
     - cython --version
+    - cython -3 pep695.py
+    - cythonize -3 -i pep695.py  # [linux]
+    - python -c "import pep695"  # [linux]
   files:
     - fib.pyx
+    - pep695.py
 
 about:
   home: http://www.cython.org/

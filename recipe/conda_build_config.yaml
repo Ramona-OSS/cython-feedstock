@@ -1,3 +1,6 @@
 use_noarch:
-- True
 - False
+channel_targets:
+- ramonaoptics main
+channel_sources:
+- conda-forge

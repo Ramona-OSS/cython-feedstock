@@ -1,0 +1,1760 @@
+Compile PEP 695 type parameters and type aliases
+
+Generic functions, generic classes and "type" statements compile and keep
+their runtime behaviour. Includes the parser from pull request 7540.
+https://github.com/cython/cython/issues/6371
+https://github.com/cython/cython/pull/7540
+
+diff --git a/Cython/CodeWriter.py b/Cython/CodeWriter.py
+index d363315..988e73f 100644
+--- a/Cython/CodeWriter.py
++++ b/Cython/CodeWriter.py
+@@ -620,6 +620,10 @@ class ExpressionWriter(TreeVisitor):
+         self.visit(node.operand)
+         self.operator_exit()
+ 
++    def visit_StarredUnpackingNode(self, node):
++        self.put("*")
++        self.visit(node.target)
++
+     def visit_BinopNode(self, node):
+         op = node.operator
+         prec = self.binop_precedence.get(op, 0)
+diff --git a/Cython/Compiler/AnalysedTreeTransforms.py b/Cython/Compiler/AnalysedTreeTransforms.py
+index 7ab54d7..a5112c3 100644
+--- a/Cython/Compiler/AnalysedTreeTransforms.py
++++ b/Cython/Compiler/AnalysedTreeTransforms.py
+@@ -59,6 +59,15 @@ class AutoTestDictTransform(ScopeTrackingTransform):
+         # do not have a docstring
+         return node
+ 
++    def visit_LambdaNode(self, node):
++        # PEP 695 annotation scopes and generic functions are lambda nodes
++        def_node = node.def_node
++        if def_node.is_annotation_scope:
++            self.visitchildren(def_node)
++        elif def_node.is_generic_function:
++            self.visit_FuncDefNode(def_node)
++        return node
++
+     def visit_FuncDefNode(self, node):
+         if not node.doc or (isinstance(node, DefNode) and node.fused_py_func):
+             return node
+diff --git a/Cython/Compiler/AutoDocTransforms.py b/Cython/Compiler/AutoDocTransforms.py
+index 24e4034..b85a637 100644
+--- a/Cython/Compiler/AutoDocTransforms.py
++++ b/Cython/Compiler/AutoDocTransforms.py
+@@ -87,7 +87,7 @@ class EmbedSignature(CythonTransform):
+             if not self.is_format_clinic:
+                 annotation = self._fmt_annotation(arg.annotation)
+         if arg.default:
+-            defaultval = self._fmt_expr(arg.default)
++            defaultval = self._fmt_expr(arg.original_default or arg.default)
+         if annotation:
+             arg_doc = arg_doc + (': %s' % annotation)
+             if defaultval:
+@@ -205,7 +205,12 @@ class EmbedSignature(CythonTransform):
+         return node
+ 
+     def visit_LambdaNode(self, node):
+-        # lambda expressions so not have signature or inner functions
++        # lambda expressions so not have signature or inner functions,
++        # but PEP 695 annotation scopes and generic functions are lambda nodes
++        if node.def_node.is_annotation_scope:
++            self.visitchildren(node.def_node)
++        elif node.def_node.is_generic_function:
++            self.visit(node.def_node)
+         return node
+ 
+     def visit_DefNode(self, node):
+diff --git a/Cython/Compiler/ExprNodes.py b/Cython/Compiler/ExprNodes.py
+index 763090a..0ed7e4d 100644
+--- a/Cython/Compiler/ExprNodes.py
++++ b/Cython/Compiler/ExprNodes.py
+@@ -10809,6 +10809,7 @@ class PyCFunctionNode(ExprNode, ModuleNameMixin):
+ 
+     specialized_cpdefs = None
+     is_specialization = False
++    defers_class_cell = False  # a generic method: its annotation scope fills the class cell
+ 
+     @classmethod
+     def from_defnode(cls, node, binding):
+@@ -11043,7 +11044,7 @@ class PyCFunctionNode(ExprNode, ModuleNameMixin):
+         self.generate_gotref(code)
+         code.put_make_object_deferred(self.result())
+ 
+-        if def_node.requires_classobj:
++        if def_node.requires_classobj and not self.defers_class_cell:
+             assert code.pyclass_stack, "pyclass_stack is empty"
+             class_node = code.pyclass_stack[-1]
+             code.putln(
+@@ -11363,20 +11364,46 @@ class LambdaNode(InnerFunctionNode):
+         super().generate_result_code(code)
+ 
+ 
+-class GeneratorExpressionNode(LambdaNode):
++class DirectlyCalledLambdaNode(LambdaNode):
++    # A function that is called where it is defined, without creating a function object.
++    # The result is the return value of the call.
++    #
++    # call_parameters [ExprNode]   (Internal) parameters passed to the DefNode call
++
++    binding = False
++
++    child_attrs = LambdaNode.child_attrs + ["call_parameters"]
++    subexprs = LambdaNode.subexprs + ["call_parameters"]
++
++    def analyse_declarations(self, env):
++        super().analyse_declarations(env)
++        # No pymethdef required
++        self.def_node.pymethdef_required = False
++        self.def_node.py_wrapper_required = False
++        self.def_node.is_cyfunction = False
++
++    def generate_result_code(self, code):
++        args_to_call = [self.closure_result_code()] + [
++            parameter.result_as(arg.type) for arg, parameter in zip(self.def_node.args, self.call_parameters)]
++        args_to_call = ", ".join(args_to_call)
++        code.putln(
++            '%s = %s(%s); %s' % (
++                self.result(),
++                self.def_node.entry.pyfunc_cname,
++                args_to_call,
++                code.error_goto_if_null(self.result(), self.pos)))
++        self.generate_gotref(code)
++
++
++class GeneratorExpressionNode(DirectlyCalledLambdaNode):
+     # A generator expression, e.g.  (i for i in range(10))
+     #
+     # Result is a generator.
+     #
+     # loop      ForStatNode   the for-loop, containing a YieldExprNode
+     # def_node  DefNode       the underlying generator 'def' node
+-    # call_parameters [ExprNode]   (Internal) parameters passed to the DefNode call
+ 
+     name = StringEncoding.EncodedString('genexpr')
+-    binding = False
+-
+-    child_attrs = LambdaNode.child_attrs + ["call_parameters"]
+-    subexprs = LambdaNode.subexprs + ["call_parameters"]
+ 
+     def __init__(self, pos, *args, **kwds):
+         super().__init__(pos, *args, **kwds)
+@@ -11388,10 +11415,6 @@ class GeneratorExpressionNode(LambdaNode):
+             return
+         self.genexpr_name = env.next_id('genexpr')
+         super().analyse_declarations(env)
+-        # No pymethdef required
+-        self.def_node.pymethdef_required = False
+-        self.def_node.py_wrapper_required = False
+-        self.def_node.is_cyfunction = False
+         # Force genexpr signature
+         self.def_node.entry.signature = TypeSlots.pyfunction_noargs
+         # setup loop scope
+@@ -11401,17 +11424,156 @@ class GeneratorExpressionNode(LambdaNode):
+         else:
+             assert isinstance(self.loop, Nodes.ForFromStatNode)
+ 
++
++class AnnotationScopeNode(DirectlyCalledLambdaNode):
++    # The annotation scope of a PEP 695 generic class, function or type alias.
++    #
++    # def_node         DefNode          the hidden annotation scope function
++    # decorators       [ExprNode]       applied to the result, evaluated before the call
++    # call_parameters  [ExprNode]       the '__classdictcell__' in a class body, and the
++    #                                   argument defaults of a generic function
++    # function_node    LambdaNode       the generic method that must go into the class cell
++
++    # The decorators are evaluated before the argument defaults.
++    subexprs = LambdaNode.subexprs + ['decorators', 'call_parameters']
++    child_attrs = LambdaNode.child_attrs + ['decorators', 'call_parameters']
++
++    function_node = None
++
++    def analyse_types(self, env):
++        self.decorators = [decorator.analyse_types(env).coerce_to_pyobject(env) for decorator in self.decorators]
++        self.call_parameters = [
++            parameter.analyse_types(env).coerce_to_pyobject(env) for parameter in self.call_parameters]
++        self.def_node = self.def_node.analyse_expressions(env)
++        return self
++
+     def generate_result_code(self, code):
+-        args_to_call = ([self.closure_result_code()] +
+-                        [ cp.result() for cp in self.call_parameters ])
+-        args_to_call = ", ".join(args_to_call)
+-        code.putln(
+-            '%s = %s(%s); %s' % (
+-                self.result(),
+-                self.def_node.entry.pyfunc_cname,
+-                args_to_call,
+-                code.error_goto_if_null(self.result(), self.pos)))
++        super().generate_result_code(code)
++        if self.function_node is not None and self.function_node.def_node.requires_classobj:
++            class_node = code.pyclass_stack[-1]
++            code.putln(code.error_goto_if_neg(
++                f"PyList_Append({class_node.class_cell.result()}, {self.result()})", self.pos))
++        if self.decorators:
++            code.globalstate.use_utility_code(
++                UtilityCode.load_cached("PyObjectCallOneArg", "ObjectHandling.c"))
++            decorated = code.funcstate.allocate_temp(py_object_type, manage_ref=True)
++            for decorator in self.decorators[::-1]:
++                code.putln(
++                    f"{decorated} = __Pyx_PyObject_CallOneArg({decorator.py_result()}, {self.result()}); "
++                    f"{code.error_goto_if_null(decorated, self.pos)}")
++                code.put_gotref(decorated, py_object_type)
++                code.put_decref_set(self.result(), py_object_type, decorated)
++                code.putln(f"{decorated} = 0;")
++            code.funcstate.release_temp(decorated)
++
++
++class TypeParametersCodeNode(AtomicExprNode):
++    # The code object of the generated source that creates PEP 695 type
++    # parameters or a type alias.  It is compiled once, at module initialisation.
++    #
++    # source         string
++    # has_defaults   boolean    the type parameters have PEP 696 defaults
++
++    type = py_object_type
++    is_temp = False
++
++    def analyse_types(self, env):
++        return self
++
++    def may_be_none(self):
++        return False
++
++    def calculate_result_code(self):
++        return self.result_code
++
++    def generate_evaluation_code(self, code):
++        self.result_code = code.get_py_const('typeparams', dedup_key=(TypeParametersCodeNode, self.source))
++        const_code = code.get_cached_constants_writer(self.result_code)
++        if const_code is None:
++            return
++        const_code.globalstate.use_utility_code(
++            UtilityCode.load_cached("CompileTypeParameters", "TypeParameters.c"))
++        source = StringEncoding.bytes_literal(self.source.encode('utf-8'), 'utf-8').as_c_string_literal()
++        const_code.mark_pos(self.pos)
++        const_code.putln(
++            f"{self.result_code} = __Pyx_CompileTypeParameters({source}, {int(self.has_defaults)}); "
++            f"{const_code.error_goto_if_null(self.result_code, self.pos)}")
++
++    def generate_result_code(self, code):
++        pass
++
++
++class ClassDictNameNode(ExprNode):
++    # A name in an annotation scope inside a class body.
++    # Looks up the class namespace first, then the enclosing
++    # function scopes or the globals and builtins.
++    #
++    # name_node        NameNode or None (after analysis, for a global or builtin name)
++    # class_dict_cell  ExprNode     the '__classdictcell__' of the class
++
++    subexprs = ['class_dict_cell']
++    child_attrs = ['class_dict_cell', 'name_node']
++
++    type = py_object_type
++    is_temp = True
++    lookup_name = None
++
++    def _find_class_scope(self, env):
++        while not env.is_py_class_scope:
++            env = env.parent_scope
++        return env
++
++    def analyse_as_module(self, env):
++        if self._find_class_scope(env).lookup_here(self.name_node.name) is None:
++            return self.name_node.analyse_as_module(env)
++        return None
++
++    def analyse_types(self, env):
++        name = self.name_node.name
++        class_scope = self._find_class_scope(env)
++        class_entry = class_scope.lookup_here(name)
++        if class_entry is not None and class_entry.scope is not class_scope:
++            # 'global' or 'nonlocal' in the class body: the class namespace is not searched
++            if class_entry.scope.is_module_scope:
++                self.name_node.entry = class_entry
++            return self.name_node.analyse_types(env)
++        if class_entry is not None:
++            # bound in the class body: like there, enclosing functions are not searched
++            entry = None
++        else:
++            entry = env.lookup(name)
++        if entry is None or entry.is_pyglobal or entry.scope.is_builtin_scope:
++            self.name_node = None
++        else:
++            self.name_node = self.name_node.analyse_types(env).coerce_to_pyobject(env)
++        self.lookup_name = env.mangle_class_private_name(name)
++        self.class_dict_cell = self.class_dict_cell.analyse_types(env)
++        return self
++
++    def generate_result_code(self, code):
++        name = code.intern_identifier(self.lookup_name)
++        cell = self.class_dict_cell.py_result()
++        if self.name_node is None:
++            code.globalstate.use_utility_code(
++                UtilityCode.load_cached("GetNameInClassDictCell", "TypeParameters.c"))
++            code.putln(
++                f"{self.result()} = __Pyx_GetNameInClassDictCell({cell}, {name}); "
++                f"{code.error_goto_if_null(self.result(), self.pos)}")
++            self.generate_gotref(code)
++            return
++        code.globalstate.use_utility_code(
++            UtilityCode.load_cached("LookupClassDictCell", "TypeParameters.c"))
++        code.putln(f"{self.result()} = __Pyx_LookupClassDictCell({cell}, {name});")
++        code.putln(f"if ({self.result()}) {{")
+         self.generate_gotref(code)
++        code.putln("} else {")
++        code.putln(code.error_goto_if("PyErr_Occurred()", self.pos))
++        self.name_node.generate_evaluation_code(code)
++        self.name_node.make_owned_reference(code)
++        code.putln(f"{self.result()} = {self.name_node.result_as(self.ctype())};")
++        self.name_node.generate_post_assignment_code(code)
++        self.name_node.free_temps(code)
++        code.putln("}")
+ 
+ 
+ class YieldExprNode(ExprNode):
+diff --git a/Cython/Compiler/Nodes.py b/Cython/Compiler/Nodes.py
+index 01c3b2c..fbd360a 100644
+--- a/Cython/Compiler/Nodes.py
++++ b/Cython/Compiler/Nodes.py
+@@ -950,6 +950,7 @@ class CArgDeclNode(Node):
+     # or_none        boolean            Tagged with 'or None'
+     # accept_none    boolean            Resolved boolean for not_none/or_none
+     # default        ExprNode or None
++    # original_default  ExprNode or None  'default' as written, if it was moved out (PEP 695)
+     # default_value  PyObjectConst      constant for default value
+     # annotation     ExprNode or None   Py3 function arg annotation
+     # is_self_arg    boolean            Is the "self" arg of an extension type method
+@@ -978,6 +979,7 @@ class CArgDeclNode(Node):
+     type = None
+     name_declarator = None
+     default_value = None
++    original_default = None
+     annotation = None
+     is_dynamic = 0
+     defaults_class_key = None
+@@ -1968,6 +1970,7 @@ class FuncDefNode(StatNode, BlockNode):
+     #  starstar_arg  PyArgDeclNode or None  ** argument
+     #
+     #  is_async_def  boolean          is a Coroutine function
++    #  is_annotation_scope  boolean   is the hidden function that evaluates PEP 695 type parameters
+     #
+     #  has_fused_arguments  boolean
+     #       Whether this cdef function has fused parameters. This is needed
+@@ -1989,6 +1992,7 @@ class FuncDefNode(StatNode, BlockNode):
+     is_asyncgen = False
+     is_generator_body = False
+     is_async_def = False
++    is_annotation_scope = False
+     modifiers = []
+     has_fused_arguments = False
+     star_arg = None
+@@ -3198,6 +3202,7 @@ class DefNode(FuncDefNode):
+     # body          StatListNode
+     # return_type_annotation
+     #               ExprNode or None       the Py3 return type annotation
++    # type_params   TypeParameterListNode or None  PEP695 type parameters
+     #
+     #  The following subnode is constructed internally
+     #  when the def statement is inside a Python class definition.
+@@ -3208,9 +3213,13 @@ class DefNode(FuncDefNode):
+     #  py_cfunc_node  PyCFunctionNode/InnerFunctionNode   The PyCFunction to create and assign
+     #
+     # decorator_indirection IndirectionNode Used to remove __Pyx_Method_ClassMethod for fused functions
++    #
++    # private_names_class   string     Class name used to mangle 'private_names' (generic classes only)
++    # private_names         [string]   The private type parameter names of a generic class
++    # is_generic_function   boolean    A PEP 695 generic function, which is an expression that does not bind its name
+ 
+-    child_attrs = ["args", "star_arg", "starstar_arg", "body", "decorators", "return_type_annotation"]
+-    outer_attrs = ["decorators", "return_type_annotation"]
++    child_attrs = ["args", "star_arg", "starstar_arg", "body", "decorators", "return_type_annotation", "type_params"]
++    outer_attrs = ["decorators", "return_type_annotation", "type_params"]
+ 
+     is_staticmethod = False
+     is_classmethod = False
+@@ -3228,6 +3237,10 @@ class DefNode(FuncDefNode):
+     requires_classobj = False
+     defaults_struct = None  # Dynamic kwrds structure name
+     doc = None
++    type_params = None
++    private_names_class = None
++    private_names = ()
++    is_generic_function = False
+ 
+     fused_py_func = False
+     specialized_cpdefs = None
+@@ -3364,7 +3377,7 @@ class DefNode(FuncDefNode):
+                     self.pos, decorator=NameNode(self.pos, name=EncodedString('classmethod'))))
+ 
+         self.analyse_argument_types(env)
+-        if self.name == '<lambda>':
++        if self.name == '<lambda>' or self.is_generic_function or self.is_annotation_scope:
+             self.declare_lambda_function(env)
+         else:
+             self.declare_pyfunction(env)
+@@ -3379,6 +3392,12 @@ class DefNode(FuncDefNode):
+                     self.return_type = return_type
+ 
+         self.create_local_scope(env)
++        if self.is_annotation_scope:
++            self.local_scope.is_annotation_scope = True
++            self.local_scope.qualified_name = env.qualified_name
++            if self.private_names_class is not None:
++                self.local_scope.private_names_class = self.private_names_class
++                self.local_scope.private_names = self.private_names
+ 
+         self.py_wrapper = DefNodeWrapper(
+             self.pos,
+@@ -3622,6 +3641,14 @@ class DefNode(FuncDefNode):
+     def declare_lambda_function(self, env):
+         entry = env.declare_lambda_function(self.lambda_name, self.pos)
+         entry.doc = None
++        if self.is_annotation_scope:
++            entry.qualified_name = env.qualify_name(self.name)
++        elif self.is_generic_function:
++            entry.name = self.name
++            entry.qualified_name = env.qualify_name(self.name)
++            if Options.docstrings:
++                entry.doc = embed_position(self.pos, self.doc)
++                entry.doc_cname = punycodify_name(Naming.funcdoc_prefix + env.next_id(env.scope_prefix) + self.name)
+         self.entry = entry
+         self.entry.pyfunc_cname = entry.cname
+ 
+@@ -3667,12 +3694,12 @@ class DefNode(FuncDefNode):
+         return self
+ 
+     def needs_assignment_synthesis(self, env, code=None):
++        if self.no_assignment_synthesis:
++            return False
+         if self.is_staticmethod:
+             return True
+         if self.specialized_cpdefs or self.entry.is_fused_specialized:
+             return False
+-        if self.no_assignment_synthesis:
+-            return False
+         if self.entry.is_special:
+             return False
+         if self.entry.is_anonymous:
+@@ -5202,6 +5229,7 @@ class PyClassDefNode(ClassDefNode):
+     #  scope    PyClassScope
+     #  decorators    [DecoratorNode]        list of decorators or None
+     #  bases    ExprNode        Expression that evaluates to a tuple of base classes
++    #  type_params TypeParameterListNode or None   PEP 695 type parameters
+     #
+     #  The following subnodes are constructed internally:
+     #
+@@ -5214,7 +5242,8 @@ class PyClassDefNode(ClassDefNode):
+ 
+     child_attrs = ["doc_node", "body", "dict", "metaclass", "mkw", "bases",
+                    "classobj", "class_result",
+-                   "target", "class_cell", "decorators", "orig_bases"]
++                   "target", "class_cell", "decorators", "orig_bases",
++                   "type_params"]
+     decorators = None
+     class_result_before_decorators = None
+     class_result = None
+@@ -5223,15 +5252,20 @@ class PyClassDefNode(ClassDefNode):
+     mkw = None
+     doc_node = None
+     orig_bases = None
++    type_params = None
+ 
+     def __init__(self, pos, name, bases, doc, body, decorators=None,
+-                 keyword_args=None, force_py3_semantics=False):
++                 keyword_args=None, type_params=None, force_py3_semantics=False):
+         StatNode.__init__(self, pos)
+         self.name = name
+         self.doc = doc
+         self.body = body
+         self.decorators = decorators
+         self.bases = bases
++        self.type_params = type_params
++        if type_params is not None:
++            # ExpandTypeParameters adds the 'Generic[...]' base, which needs the Python 3 class creation.
++            force_py3_semantics = True
+         from . import ExprNodes
+         if self.doc and Options.docstrings:
+             doc = embed_position(self.pos, self.doc)
+@@ -11282,6 +11316,39 @@ class CnameDecoratorNode(StatNode):
+         self.node.generate_execution_code(code)
+ 
+ 
++class TypeParameterNode(Node):
++    """
++    A PEP-695 type parameter.
++    """
++    is_star: cython.bint
++    is_starstar: cython.bint
++    name: str
++    annotation: 'ExprNodes.AnnotationNode'
++    default_value: 'ExprNodes.ExprNode'
++
++    child_attrs = ['annotation', 'default_value']
++
++
++class TypeParameterListNode(Node):
++    """
++    A list of PEP695 type parameters
++    """
++    params: list[TypeParameterNode]
++
++    child_attrs = ['params']
++
++
++class TypeAliasNode(StatNode):
++    """
++    A PEP-695 type alias
++    """
++    name: str
++    # type_params: None | TypeParameterListNode  # commented out for Python 3.9 reasons
++    value: 'ExprNodes.ExprNode'
++
++    child_attrs = ['type_params', 'value']
++
++
+ class ErrorNode(Node):
+     """
+     Node type for things that we want to get through the parser
+diff --git a/Cython/Compiler/Optimize.py b/Cython/Compiler/Optimize.py
+index 220ee25..52e7b42 100644
+--- a/Cython/Compiler/Optimize.py
++++ b/Cython/Compiler/Optimize.py
+@@ -2271,7 +2271,8 @@ class InlineDefNodeCalls(Visitor.NodeRefCleanupMixin, Visitor.EnvTransform):
+         if not function_name.is_name:
+             return node
+         function = self.get_constant_value_node(function_name)
+-        if not isinstance(function, ExprNodes.PyCFunctionNode):
++        if (not isinstance(function, ExprNodes.PyCFunctionNode) or
++                isinstance(function, ExprNodes.DirectlyCalledLambdaNode)):
+             return node
+         inlined = ExprNodes.InlinedDefNodeCallNode(
+             node.pos, function_name=function_name,
+diff --git a/Cython/Compiler/Options.py b/Cython/Compiler/Options.py
+index c596753..4b0c1a3 100644
+--- a/Cython/Compiler/Options.py
++++ b/Cython/Compiler/Options.py
+@@ -249,6 +249,7 @@ _directive_defaults = {
+     'warn.unused_arg': False,
+     'warn.unused_result': False,
+     'warn.multiple_declarators': True,
++    'warn.pep695': True,
+     'warn.deprecated.DEF': False,
+     'warn.deprecated.IF': True,
+     'show_performance_hints': True,
+diff --git a/Cython/Compiler/ParseTreeTransforms.pxd b/Cython/Compiler/ParseTreeTransforms.pxd
+index fecd91e..fd9e04f 100644
+--- a/Cython/Compiler/ParseTreeTransforms.pxd
++++ b/Cython/Compiler/ParseTreeTransforms.pxd
+@@ -18,6 +18,7 @@ cdef class PostParse(ScopeTrackingTransform):
+     cdef size_t genexpr_counter
+     cdef except_star_validation_tracker
+     cdef bint in_pattern_node
++    cdef str in_type_param  # empty for "not"
+     cdef _visit_assignment_node(self, node, list expr_list)
+ 
+ 
+@@ -58,7 +59,6 @@ cdef class MarkClosureVisitor(CythonTransform):
+ @cython.final
+ cdef class CreateClosureClasses(CythonTransform):
+     cdef list path
+-    cdef bint in_lambda
+     cdef module_scope
+     cdef generator_class
+ 
+diff --git a/Cython/Compiler/ParseTreeTransforms.py b/Cython/Compiler/ParseTreeTransforms.py
+index 4f506dd..9dcb24d 100644
+--- a/Cython/Compiler/ParseTreeTransforms.py
++++ b/Cython/Compiler/ParseTreeTransforms.py
+@@ -186,6 +186,7 @@ class PostParse(ScopeTrackingTransform):
+         }
+         self.except_star_validation_tracker = None
+         self.in_pattern_node = False
++        self.in_type_param = ""
+ 
+     def visit_LambdaNode(self, node):
+         # unpack a lambda expression into the corresponding DefNode
+@@ -392,8 +393,10 @@ class PostParse(ScopeTrackingTransform):
+     def visit_FuncDefNode(self, node):
+         old_validation_tracker = self.except_star_validation_tracker
+         self.except_star_validation_tracker = node
++        old_in_type_param, self.in_type_param = self.in_type_param, ""
+         node = super(PostParse, self).visit_FuncDefNode(node)
+         self.except_star_validation_tracker = old_validation_tracker
++        self.in_type_param = old_in_type_param
+         return node
+ 
+     def visit_ExceptStarChainNode(self, node):
+@@ -447,8 +450,78 @@ class PostParse(ScopeTrackingTransform):
+             warning(node.pos, f"'{node.name}' relates to the old Python 2 buffer protocol "
+                     "and is no longer used.", 2)
+             return None  # drop the node - the arguments are invalid for a def node
++        if node.type_params:
++            in_type_param, self.in_type_param = self.in_type_param, "the definition of a generic"
++            # Visit these individually just to find out if anything disallowed is used
++            # (accepting that it gets visited twice).
++            for a in node.args:
++                self.visitchildren(a, attrs=None, exclude=['default'])
++            for a in (node.star_arg, node.starstar_arg):
++                if a is not None and a.annotation is not None:
++                    self.visit(a.annotation)
++            if node.return_type_annotation is not None:
++                self.visit(node.return_type_annotation)
++            self.in_type_param = in_type_param
+         return self.visit_FuncDefNode(node)
+ 
++    def visit_PyClassDefNode(self, node):
++        if node.type_params:
++            in_type_param, self.in_type_param = self.in_type_param, "the definition of a generic"
++            header_attrs = ('bases', 'mkw', 'metaclass')
++            self.visitchildren(node, attrs=header_attrs)
++            self.in_type_param = in_type_param
++            outer_scope_type, outer_scope_node = self.scope_type, self.scope_node
++            self.scope_type = 'pyclass'
++            self.scope_node = node
++            self.visitchildren(node, attrs=None, exclude=header_attrs)
++            self.scope_type, self.scope_node = outer_scope_type, outer_scope_node
++            return node
++        return super().visit_PyClassDefNode(node)
++
++    def visit_TypeAliasNode(self, node):
++        in_type_param, self.in_type_param = self.in_type_param, "a type alias"
++        self.visitchildren(node)
++        self.in_type_param = in_type_param
++        return node
++
++    def visit_TypeParameterListNode(self, node):
++        in_type_param = self.in_type_param
++        if not in_type_param:
++            self.in_type_param = "a TypeVar bound"
++        seen = set()
++        seen_default = False
++        for p in node.params:
++            if p.name in seen:
++                error(p.pos, f"duplicate type parameter '{p.name}'")
++            seen.add(p.name)
++            if p.default_value is not None:
++                seen_default = True
++                if p.default_value.is_starred and not p.is_star:
++                    error(p.default_value.pos, "starred expression is not allowed here")
++            elif seen_default:
++                error(p.pos, f"non-default type parameter '{p.name}' follows default type parameter")
++        self.visitchildren(node)
++        self.in_type_param = in_type_param
++        return node
++
++    def visit_YieldExprNode(self, node):
++        if self.in_type_param:
++            error(node.pos,
++                  f"{node.expr_keyword} expression cannot be used within {self.in_type_param}")
++        return self.visit_Node(node)
++
++    def visit_AssignmentExpressionNode(self, node):
++        if self.in_type_param:
++            error(node.pos,
++                  f"named expression cannot be used within {self.in_type_param}")
++        return self.visit_Node(node)
++
++    def visit_AnnotationNode(self, node):
++        if self.in_type_param:
++            # So we can catch any of the banned syntax in type params here
++            node.expr = self.visit(node.expr)
++        return node
++
+ 
+ class _AssignmentExpressionTargetNameFinder(TreeVisitor):
+     def __init__(self):
+@@ -492,6 +565,7 @@ class _AssignmentExpressionChecker(TreeVisitor):
+         self.target_names_dict = target_name_finder.target_names
+         self.in_iterator = False
+         self.in_nested_generator = False
++        self.in_type_alias = False
+         self.scope_is_class = scope_is_class
+         self.current_target_names = ()
+         self.all_target_names = set()
+@@ -2480,7 +2554,11 @@ if VALUE is not None:
+ 
+         if self.fused_function or self.in_lambda:
+             if self.fused_function not in self.fused_error_funcs:
+-                if self.in_lambda:
++                if node.is_generic_function:
++                    error(node.pos, "Type parameters cannot be used on fused functions.")
++                elif self.in_lambda and node.name != '<lambda>':
++                    error(node.pos, "Fused functions are not allowed inside generic functions and classes.")
++                elif self.in_lambda:
+                     error(node.pos, "Fused lambdas not allowed")
+                 else:
+                     error(node.pos, "Cannot nest fused functions")
+@@ -2854,11 +2932,12 @@ class CalculateQualifiedNamesTransform(EnvTransform):
+         node.qualname = EncodedString('.'.join(qualname))
+         node.module_name = self.module_name
+ 
+-    def _append_entry(self, entry):
++    def _append_entry(self, entry, name=None):
++        name = name or entry.name
+         if entry.is_pyglobal and not entry.is_pyclass_attr:
+-            self.qualified_name = [entry.name]
++            self.qualified_name = [name]
+         else:
+-            self.qualified_name.append(entry.name)
++            self.qualified_name.append(name)
+ 
+     def visit_ClassNode(self, node):
+         self._set_qualname(node, node.name)
+@@ -2896,6 +2975,10 @@ class CalculateQualifiedNamesTransform(EnvTransform):
+         return node
+ 
+     def visit_FuncDefNode(self, node):
++        if node.is_annotation_scope:
++            # PEP 695 annotation scopes do not appear in qualified names
++            self._super_visit_FuncDefNode(node)
++            return node
+         orig_qualified_name = self.qualified_name[:]
+         if getattr(node, 'name', None) == '<lambda>':
+             self.qualified_name.append('<lambda>')
+@@ -2928,7 +3011,11 @@ class CalculateQualifiedNamesTransform(EnvTransform):
+         orig_qualified_name = self.qualified_name[:]
+         entry = (getattr(node, 'entry', None) or             # PyClass
+                  self.current_env().lookup_here(node.target.name))  # CClass
+-        self._append_entry(entry)
++        env = self.current_env()
++        if env.is_annotation_scope:
++            # The name of a PEP 695 generic class is bound outside of its annotation scope.
++            entry = env.parent_scope.lookup_here(node.name)
++        self._append_entry(entry, getattr(node, 'name', None))
+         self._super_visit_ClassDefNode(node)
+         if self.needs_qualname_assignment:
+             self.generate_assignment(node, "__qualname__",
+@@ -3149,6 +3236,23 @@ class ExpandInplaceOperators(EnvTransform):
+         # In-place assignments can't happen within an expression.
+         return node
+ 
++    def visit_LambdaNode(self, node):
++        # ... but in the function body of a PEP 695 generic function or class.
++        self.visitchildren(node)
++        return node
++
++
++def ignore_type_params(node, directives, owner):
++    if node.type_params is None:
++        return
++    if directives['warn.pep695']:
++        warning(
++            node.type_params.pos,
++            f"Type parameters of {owner} are ignored by Cython.\n"
++            "This warning can be disabled with the warn.pep695 directive.",
++            2)
++    node.type_params = None
++
+ 
+ class AdjustDefByDirectives(CythonTransform, SkipDeclarations):
+     """
+@@ -3199,6 +3303,7 @@ class AdjustDefByDirectives(CythonTransform, SkipDeclarations):
+                 error(node.pos, "cfunc and ccall directives cannot be combined")
+             if with_gil:
+                 error(node.pos, "ccall functions cannot be declared 'with_gil'")
++            ignore_type_params(node, self.directives, "cpdef functions")
+             node = node.as_cfunction(
+                 overridable=True, modifiers=modifiers, nogil=nogil,
+                 returns=return_type_node, except_val=except_val, has_explicit_exc_clause=has_explicit_exc_clause)
+@@ -3207,6 +3312,7 @@ class AdjustDefByDirectives(CythonTransform, SkipDeclarations):
+             if self.in_py_class:
+                 error(node.pos, "cfunc directive is not allowed here")
+             else:
++                ignore_type_params(node, self.directives, "cdef functions")
+                 node = node.as_cfunction(
+                     overridable=False, modifiers=modifiers, nogil=nogil, with_gil=with_gil,
+                     returns=return_type_node, except_val=except_val, has_explicit_exc_clause=has_explicit_exc_clause)
+@@ -3246,6 +3352,7 @@ class AdjustDefByDirectives(CythonTransform, SkipDeclarations):
+ 
+     def visit_PyClassDefNode(self, node):
+         if any(directive in self.directives for directive in self.converts_to_cclass):
++            ignore_type_params(node, self.directives, "extension types")
+             node = node.as_cclass()
+             return self.visit(node)
+         else:
+@@ -3263,6 +3370,361 @@ class AdjustDefByDirectives(CythonTransform, SkipDeclarations):
+         return node
+ 
+ 
++class _ClassDictNames(VisitorTransform):
++    """
++    Makes the names in an annotation scope inside a class body look up
++    the class namespace first (PEP 695).  Nested scopes are left alone.
++    """
++    def __init__(self, type_param_names):
++        super().__init__()
++        self.type_param_names = type_param_names
++
++    def visit_NameNode(self, node):
++        if node.name in self.type_param_names or node.is_cython_module or node.cython_attribute:
++            return node
++        return ExprNodes.ClassDictNameNode(
++            node.pos, name_node=node,
++            class_dict_cell=ExprNodes.NameNode(node.pos, name=EncodedString('__classdictcell__')))
++
++    def visit_LambdaNode(self, node):
++        for arg in node.def_node.args:
++            if arg.default is not None:
++                arg.default = self.visit(arg.default)
++        return node
++
++    def visit_GeneratorExpressionNode(self, node):
++        if isinstance(node.loop, Nodes._ForInStatNode):
++            node.loop.iterator = self.visit(node.loop.iterator)
++        return node
++
++    def visit_ComprehensionNode(self, node):
++        if isinstance(node.loop, Nodes._ForInStatNode):
++            node.loop.iterator = self.visit(node.loop.iterator)
++        return node
++
++    def visit_AnnotationNode(self, node):
++        return node
++
++    visit_Node = VisitorTransform.recurse_to_children
++
++
++class ExpandTypeParameters(ScopeTrackingTransform):
++    """
++    Implements PEP 695 generic functions, generic classes and type aliases.
++
++    Each one becomes a hidden "annotation scope" function that is called
++    where it is defined:
++
++        @decorator
++        def f[T: Bound](x=default): ...
++
++    becomes, roughly,
++
++        def <generic parameters of f>(__pyx_default_0):
++            __pyx_type_params = <create the type parameters>
++            T, = __pyx_type_params
++            __pyx_function = (def f(x=__pyx_default_0): ...)
++            __pyx_function.__type_params__ = __pyx_type_params
++            return __pyx_function
++        f = decorator(<generic parameters of f>(default))
++
++    An annotation scope in a class body also receives the class namespace,
++    where its names are looked up first.  As in CPython, it gets it through
++    the '__classdictcell__' of the class, which type.__new__() changes to hold
++    the dict of the new class.
++
++    The type parameters (and type aliases) are created by CPython itself
++    from a short generated source, which keeps their bounds, constraints,
++    defaults and values lazily evaluated.  Each lazy expression becomes a
++    lambda in the annotation scope that the generated source calls.
++    """
++
++    def visit_DefNode(self, node):
++        scope_type, scope_node = self.scope_type, self.scope_node
++        self.visit_FuncDefNode(node)
++        if node.type_params is None:
++            return node
++        if scope_type == 'cclass':
++            ignore_type_params(node, self.current_directives, "extension type methods")
++            return node
++        type_params = node.type_params.params
++        node.type_params = None
++        pos = node.pos
++        names = [param.name for param in type_params]
++        rewrite = self._class_dict_names(scope_type, names)
++
++        decorators = node.decorators or []
++        node.decorators = None
++        if scope_type == 'pyclass':
++            if node.name == '__new__':
++                node.is_staticmethod = True
++            elif node.name in Nodes.IMPLICIT_CLASSMETHODS and not any(
++                    decorator.decorator.is_name and decorator.decorator.name == 'classmethod'
++                    for decorator in decorators):
++                decorators.insert(0, Nodes.DecoratorNode(
++                    pos, decorator=ExprNodes.NameNode(pos, name=EncodedString('classmethod'))))
++        # Like decorators, defaults are evaluated before the annotation scope, outside of it.
++        defaults = []
++        for arg in node.args:
++            if arg.default is not None and not arg.default.is_literal:
++                default_name = EncodedString(f"__pyx_default_{len(defaults)}")
++                defaults.append((default_name, arg.default))
++                arg.original_default = arg.default
++                arg.default = ExprNodes.NameNode(arg.default.pos, name=default_name)
++
++        node.is_generic_function = True
++        function = ExprNodes.LambdaNode(pos, def_node=node, defers_class_cell=scope_type == 'pyclass')
++        function_name = ExprNodes.NameNode(pos, name=EncodedString('__pyx_function'))
++        stats = self._create_type_params(pos, type_params, rewrite) + [
++            Nodes.SingleAssignmentNode(pos, lhs=function_name, rhs=function),
++            Nodes.SingleAssignmentNode(
++                pos,
++                lhs=ExprNodes.AttributeNode(
++                    pos, obj=function_name.clone_node(), attribute=EncodedString('__type_params__')),
++                rhs=ExprNodes.NameNode(pos, name=EncodedString('__pyx_type_params'))),
++            Nodes.ReturnStatNode(pos, value=function_name.clone_node()),
++        ]
++        scope = self._annotation_scope(
++            pos, f"<generic parameters of {node.name}>", stats, scope_type, scope_node, decorators, defaults)
++        if scope_type == 'pyclass':
++            scope.function_node = function
++        return Nodes.SingleAssignmentNode(pos, lhs=ExprNodes.NameNode(pos, name=node.name), rhs=scope)
++
++    def visit_ModuleNode(self, node):
++        self.class_dict_cells = {}
++        self.qualified_name = []
++        return super().visit_ModuleNode(node)
++
++    def visit_FuncDefNode(self, node):
++        name = node.name if isinstance(node, Nodes.DefNode) else node.declared_name()
++        self.qualified_name += [name, '<locals>']
++        super().visit_FuncDefNode(node)
++        del self.qualified_name[-2:]
++        return node
++
++    def visit_CClassDefNode(self, node):
++        self.qualified_name.append(node.class_name)
++        super().visit_CClassDefNode(node)
++        self.qualified_name.pop()
++        return node
++
++    def visit_PyClassDefNode(self, node):
++        scope_type, scope_node = self.scope_type, self.scope_node
++        self.qualified_name.append(node.name)
++        super().visit_PyClassDefNode(node)
++        self.qualified_name.pop()
++        if node in self.class_dict_cells:
++            class_dict_cell = self.class_dict_cells[node]
++            body = Nodes.StatListNode(node.pos, stats=[
++                node.body,
++                Nodes.SingleAssignmentNode(
++                    node.pos,
++                    lhs=ExprNodes.NameNode(node.pos, name=EncodedString('__classdictcell__')),
++                    rhs=class_dict_cell),
++            ])
++            node.body = Nodes.StatListNode(node.pos, stats=[LetNode(class_dict_cell, body)])
++        if node.type_params is None:
++            return node
++        type_params = node.type_params.params
++        node.type_params = None
++        pos = node.pos
++        names = [param.name for param in type_params]
++        rewrite = self._class_dict_names(scope_type, names)
++
++        node.bases = rewrite(node.bases)
++        if node.mkw is not None:
++            node.mkw = rewrite(node.mkw)
++        if node.metaclass is not None and not isinstance(node.metaclass, ExprNodes.PyClassMetaclassNode):
++            node.metaclass = rewrite(node.metaclass)
++        generic = ExprNodes.NameNode(pos, name=EncodedString('__pyx_generic_base'))
++        if isinstance(node.bases, ExprNodes.TupleNode):
++            node.bases.args.append(generic)
++        else:
++            node.bases = ExprNodes.MergedSequenceNode(
++                pos, [node.bases, ExprNodes.TupleNode(pos, args=[generic])], Builtin.tuple_type)
++        node.body = Nodes.StatListNode(pos, stats=[
++            Nodes.SingleAssignmentNode(
++                pos,
++                lhs=ExprNodes.NameNode(pos, name=EncodedString('__type_params__')),
++                rhs=ExprNodes.NameNode(pos, name=EncodedString('__pyx_type_params'))),
++            node.body,
++        ])
++
++        decorators = node.decorators or []
++        node.decorators = None
++        node.target = ExprNodes.NameNode(pos, name=EncodedString('__pyx_class'))
++        stats = self._create_type_params(pos, type_params, rewrite, generic_base=True) + [
++            node,
++            Nodes.ReturnStatNode(pos, value=node.target.clone_node()),
++        ]
++        scope = self._annotation_scope(
++            pos, f"<generic parameters of {node.name}>", stats, scope_type, scope_node, decorators)
++        scope.def_node.private_names_class = node.name
++        scope.def_node.private_names = [name for name in names if name.startswith('__')]
++        return Nodes.SingleAssignmentNode(pos, lhs=ExprNodes.NameNode(pos, name=node.name), rhs=scope)
++
++    def visit_TypeAliasNode(self, node):
++        scope_type, scope_node = self.scope_type, self.scope_node
++        self.visitchildren(node)
++        pos = node.pos
++        type_params = node.type_params.params if node.type_params is not None else []
++        names = [param.name for param in type_params]
++        rewrite = self._class_dict_names(scope_type, names)
++
++        evaluators = []
++        source = self._type_params_source(type_params, evaluators, rewrite)
++        evaluators.append(rewrite(node.value))
++        # Python 3.15+ takes the '__qualname__' of the alias from where it is defined,
++        # so the source repeats the enclosing classes and functions.
++        lines = [
++            "global _pyx_result",
++            f"type {node.name}{source} = _pyx_evaluators[{len(evaluators) - 1}]()",
++            f"_pyx_result = {node.name}",
++        ]
++        enclosing = self.qualified_name[:]
++        while enclosing:
++            if enclosing[-1] == '<locals>':
++                function_name = enclosing[-2]
++                del enclosing[-2:]
++                lines = [f"def {function_name}():"] + [f" {line}" for line in lines] + [f"{function_name}()"]
++            else:
++                lines = [f"class {enclosing.pop()}:"] + [f" {line}" for line in lines]
++        alias = self._create_from_source(pos, ''.join(line + '\n' for line in lines), evaluators, type_params)
++        if type_params:
++            alias_name = ExprNodes.NameNode(pos, name=EncodedString('__pyx_alias'))
++            stats = [
++                Nodes.SingleAssignmentNode(pos, lhs=alias_name, rhs=alias),
++                Nodes.SingleAssignmentNode(
++                    pos,
++                    lhs=self._type_params_tuple(pos, names),
++                    rhs=ExprNodes.AttributeNode(
++                        pos, obj=alias_name.clone_node(), attribute=EncodedString('__type_params__'))),
++                Nodes.ReturnStatNode(pos, value=alias_name.clone_node()),
++            ]
++        else:
++            stats = [Nodes.ReturnStatNode(pos, value=alias)]
++        scope = self._annotation_scope(pos, node.name, stats, scope_type, scope_node)
++        return Nodes.SingleAssignmentNode(pos, lhs=ExprNodes.NameNode(pos, name=node.name), rhs=scope)
++
++    def _class_dict_names(self, scope_type, type_param_names):
++        if scope_type != 'pyclass':
++            return lambda expr: expr
++        return _ClassDictNames(set(type_param_names))
++
++    def _annotation_scope(self, pos, name, stats, scope_type, scope_node, decorators=(), parameters=()):
++        # 'parameters' are (name, value) pairs that are evaluated outside and passed in.
++        parameters = list(parameters)
++        if scope_type == 'pyclass':
++            if scope_node not in self.class_dict_cells:
++                self.class_dict_cells[scope_node] = LetRefNode(ExprNodes.PythonCapiCallNode(
++                    scope_node.pos, "__Pyx_NewClassDictCell",
++                    PyrexTypes.CFuncType(PyrexTypes.py_object_type, [
++                        PyrexTypes.CFuncTypeArg("class_namespace", PyrexTypes.py_object_type, None),
++                    ]),
++                    utility_code=Code.UtilityCode.load_cached("NewClassDictCell", "TypeParameters.c"),
++                    args=[ExprNodes.PyClassLocalsExprNode(scope_node.pos, scope_node.dict)]))
++            parameters.insert(0, (EncodedString('__classdictcell__'), self.class_dict_cells[scope_node]))
++        args = [
++            Nodes.CArgDeclNode(
++                pos,
++                base_type=Nodes.CSimpleBaseTypeNode(
++                    pos, name=None, module_path=[], is_basic_c_type=False, signed=0,
++                    complex=False, longness=0, is_self_arg=False, templates=None),
++                declarator=Nodes.CNameDeclaratorNode(pos, name=parameter_name, cname=None, default=None),
++                not_none=False, or_none=False, default=None, annotation=None, kw_only=False)
++            for parameter_name, _ in parameters
++        ]
++        call_parameters = [value for _, value in parameters]
++        def_node = Nodes.DefNode(
++            pos, name=EncodedString(name), args=args, star_arg=None, starstar_arg=None,
++            body=Nodes.StatListNode(pos, stats=stats), doc=None,
++            is_annotation_scope=True)
++        return ExprNodes.AnnotationScopeNode(
++            pos, def_node=def_node, call_parameters=call_parameters,
++            decorators=[decorator.decorator for decorator in decorators])
++
++    @staticmethod
++    def _type_params_tuple(pos, names):
++        return ExprNodes.TupleNode(pos, args=[ExprNodes.NameNode(pos, name=name) for name in names])
++
++    def _create_type_params(self, pos, type_params, rewrite, generic_base=False):
++        # A generic class also gets its 'Generic[...]' base from the generated source.
++        evaluators = []
++        source = self._type_params_source(type_params, evaluators, rewrite)
++        type_params_name = ExprNodes.NameNode(pos, name=EncodedString('__pyx_type_params'))
++        if generic_base:
++            source = (
++                f"global _pyx_result\n"
++                f"class _pyx_class{source}: pass\n"
++                f"_pyx_result = _pyx_class.__type_params__, _pyx_class.__orig_bases__[0]\n")
++            lhs = ExprNodes.TupleNode(pos, args=[
++                type_params_name, ExprNodes.NameNode(pos, name=EncodedString('__pyx_generic_base'))])
++        else:
++            source = (
++                f"global _pyx_result\n"
++                f"def _pyx_function{source}(): pass\n"
++                f"_pyx_result = _pyx_function.__type_params__\n")
++            lhs = type_params_name
++        return [
++            Nodes.SingleAssignmentNode(
++                pos, lhs=lhs, rhs=self._create_from_source(pos, source, evaluators, type_params)),
++            Nodes.SingleAssignmentNode(
++                pos,
++                lhs=self._type_params_tuple(pos, [param.name for param in type_params]),
++                rhs=type_params_name.clone_node()),
++        ]
++
++    @staticmethod
++    def _type_params_source(type_params, evaluators, rewrite):
++        def evaluator(expr):
++            evaluators.append(rewrite(expr))
++            return f"_pyx_evaluators[{len(evaluators) - 1}]()"
++
++        def starred_evaluator(expr):
++            if isinstance(expr, ExprNodes.StarredUnpackingNode):
++                return '*' + evaluator(expr.target)
++            return evaluator(expr)
++
++        if not type_params:
++            return ""
++        items = []
++        for param in type_params:
++            item = ('**' if param.is_starstar else '*' if param.is_star else '') + param.name
++            if param.annotation is not None:
++                bound = param.annotation.expr
++                if isinstance(bound, ExprNodes.TupleNode):
++                    item += ': (' + ''.join(starred_evaluator(constraint) + ', ' for constraint in bound.args) + ')'
++                else:
++                    item += ': ' + evaluator(bound)
++            if param.default_value is not None:
++                item += ' = ' + starred_evaluator(param.default_value)
++            items.append(item)
++        return '[' + ', '.join(items) + ']'
++
++    @staticmethod
++    def _create_from_source(pos, source, evaluators, type_params):
++        return ExprNodes.PythonCapiCallNode(
++            pos, "__Pyx_CreateTypeParameters",
++            PyrexTypes.CFuncType(PyrexTypes.py_object_type, [
++                PyrexTypes.CFuncTypeArg("code", PyrexTypes.py_object_type, None),
++                PyrexTypes.CFuncTypeArg("evaluators", PyrexTypes.py_object_type, None),
++            ]),
++            utility_code=Code.UtilityCode.load_cached("CreateTypeParameters", "TypeParameters.c"),
++            args=[
++                ExprNodes.TypeParametersCodeNode(
++                    pos, source=source,
++                    has_defaults=any(param.default_value is not None for param in type_params)),
++                ExprNodes.TupleNode(pos, args=[
++                    ExprNodes.LambdaNode(
++                        pos, args=[], star_arg=None, starstar_arg=None, result_expr=expr,
++                        def_node=Nodes.DefNode(
++                            pos, name=EncodedString('<lambda>'), args=[], star_arg=None, starstar_arg=None,
++                            body=Nodes.ReturnStatNode(pos, value=expr), doc=None))
++                    for expr in evaluators
++                ]),
++            ])
++
++
+ class AlignFunctionDefinitions(CythonTransform):
+     """
+     This class takes the signatures from a .pxd file and applies them to
+@@ -3278,6 +3740,7 @@ class AlignFunctionDefinitions(CythonTransform):
+         pxd_def = self.scope.lookup(node.name)
+         if pxd_def:
+             if pxd_def.is_cclass:
++                ignore_type_params(node, self.current_directives, "extension types")
+                 return self.visit_CClassDefNode(node.as_cclass(), pxd_def)
+             elif not pxd_def.scope or not pxd_def.scope.is_builtin_scope:
+                 error(node.pos, "'%s' redeclared" % node.name)
+@@ -3307,6 +3770,8 @@ class AlignFunctionDefinitions(CythonTransform):
+                 if pxd_def.pos:
+                     error(pxd_def.pos, "previous declaration here")
+                 return None
++            ignore_type_params(
++                node, self.current_directives, "cpdef functions" if pxd_def.is_overridable else "cdef functions")
+             node = node.as_cfunction(pxd_def)
+         # Enable this when nested cdef functions are allowed.
+         # self.visitchildren(node)
+@@ -3531,7 +3996,8 @@ class MarkClosureVisitor(CythonTransform):
+             doc=node.doc, decorators=node.decorators,
+             gbody=gbody, lambda_name=node.lambda_name,
+             return_type_annotation=node.return_type_annotation,
+-            is_generator_expression=node.is_generator_expression)
++            is_generator_expression=node.is_generator_expression,
++            is_generic_function=node.is_generic_function)
+         if node.needs_closure:
+             # We may have determined that we need a "full closure"
+             # so upgrade the coroutine to signal that
+@@ -3584,7 +4050,6 @@ class CreateClosureClasses(CythonTransform):
+     def __init__(self, context):
+         super().__init__(context)
+         self.path = []
+-        self.in_lambda = False
+ 
+     def visit_ModuleNode(self, node):
+         self.module_scope = node.scope
+@@ -3691,17 +4156,15 @@ class CreateClosureClasses(CythonTransform):
+             # fused function, an error has been previously issued
+             return node
+ 
+-        was_in_lambda = self.in_lambda
+-        self.in_lambda = True
+         self.create_class_from_scope(node.def_node, self.module_scope, node)
+-        self.visitchildren(node)
+-        self.in_lambda = was_in_lambda
++        self.visitchildren(node, attrs=None, exclude=('def_node',))
++        # The function body of a lambda can contain further functions (e.g. a PEP 695 generic method).
++        self.path.append(node.def_node)
++        self.visitchildren(node.def_node)
++        self.path.pop()
+         return node
+ 
+     def visit_FuncDefNode(self, node):
+-        if self.in_lambda:
+-            self.visitchildren(node)
+-            return node
+         if node.needs_closure or self.path:
+             self.create_class_from_scope(node, self.module_scope)
+             self.path.append(node)
+@@ -3776,6 +4239,11 @@ class InjectGilHandling(VisitorTransform, SkipDeclarations):
+         # No special GIL handling inside of expressions for now.
+         return node
+ 
++    def visit_LambdaNode(self, node):
++        # The function body of a PEP 695 generic function or class.
++        self.visitchildren(node)
++        return node
++
+     visit_Node = VisitorTransform.recurse_to_children
+ 
+ 
+@@ -4189,7 +4657,11 @@ class TransformBuiltinMethods(EnvTransform):
+ 
+         # Go up the stack, find the first class node and its direct method (i.e. function).
+         fdef_node = class_node = generator_node = None
++        in_annotation_scope = False
+         for stack_node, stack_scope in reversed(self.env_stack):
++            if stack_scope.is_annotation_scope:
++                in_annotation_scope = True
++                continue
+             if isinstance(stack_node, Nodes.ClassDefNode):
+                 class_node = stack_node
+                 class_scope = stack_scope
+@@ -4198,9 +4670,16 @@ class TransformBuiltinMethods(EnvTransform):
+                 generator_node = stack_node
+                 fdef_node = stack_node.gbody
+                 fdef_scope = stack_scope
++                in_annotation_scope = False
+             elif isinstance(stack_node, Nodes.FuncDefNode):
+                 fdef_node = stack_node
+                 fdef_scope = stack_scope
++                in_annotation_scope = False
++
++        if class_node and class_scope.is_py_class_scope and in_annotation_scope and not (
++                fdef_node and (generator_node or fdef_node).is_generic_function):
++            error(node.pos, "'__class__' is not supported in type parameters and type aliases of a class body")
++            return node
+ 
+         if not fdef_node or not class_node:
+             # failed to find a class or function
+@@ -4248,7 +4727,9 @@ class TransformBuiltinMethods(EnvTransform):
+         def_node = self.current_scope_node()
+         if not isinstance(def_node, Nodes.DefNode) or not def_node.args or len(self.env_stack) < 2:
+             return node
+-        class_node, class_scope = self.env_stack[-2]
++        class_node, class_scope = next(
++            (stack_node, stack_scope) for stack_node, stack_scope in reversed(self.env_stack[:-1])
++            if not stack_scope.is_annotation_scope)
+         if class_scope.is_py_class_scope:
+             def_node.requires_classobj = True
+             class_node.class_cell.is_active = True
+diff --git a/Cython/Compiler/Parsing.py b/Cython/Compiler/Parsing.py
+index 642ed52..712e6cf 100644
+--- a/Cython/Compiler/Parsing.py
++++ b/Cython/Compiler/Parsing.py
+@@ -2435,7 +2435,11 @@ def p_simple_statement(s: PyrexScanner, first_statement: cython.bint = 0):
+     elif s.sy == 'pass':
+         node = p_pass_statement(s)
+     else:
+-        node = p_expression_or_assignment(s)
++        node = None
++        if s.sy == 'IDENT' and s.systring == 'type':
++            node = p_type_alias(s)
++        if node is None:
++            node = p_expression_or_assignment(s)
+     return node
+ 
+ 
+@@ -3880,6 +3884,9 @@ def p_def_statement(s: PyrexScanner, decorators: list = None, is_async_def: cyth
+         s.enter_async()
+     s.next()
+     name = _reject_cdef_modifier_in_py(s, p_ident(s))
++    type_params = None
++    if s.sy == '[':
++        type_params = p_type_params(s)
+     s.expect(
+         '(',
+         "Expected '(', found '%s'. Did you use cdef syntax in a Python declaration? "
+@@ -3901,7 +3908,8 @@ def p_def_statement(s: PyrexScanner, decorators: list = None, is_async_def: cyth
+     return Nodes.DefNode(
+         pos, name=name, args=args, star_arg=star_arg, starstar_arg=starstar_arg,
+         doc=doc, body=body, decorators=decorators, is_async_def=is_async_def,
+-        return_type_annotation=return_type_annotation)
++        return_type_annotation=return_type_annotation,
++        type_params=type_params)
+ 
+ 
+ @cython.cfunc
+@@ -3962,6 +3970,9 @@ def p_class_statement(s: PyrexScanner, decorators):
+     class_name.encoding = s.source_encoding  # FIXME: why is this needed?
+     arg_tuple = None
+     keyword_dict = None
++    type_params = None
++    if s.sy == '[':
++        type_params = p_type_params(s)
+     if s.sy == '(':
+         positional_args, keyword_args = p_call_parse_args(s, allow_genexp=False)
+         arg_tuple, keyword_dict = p_call_build_packed_args(pos, positional_args, keyword_args)
+@@ -3974,7 +3985,8 @@ def p_class_statement(s: PyrexScanner, decorators):
+         bases=arg_tuple,
+         keyword_args=keyword_dict,
+         doc=doc, body=body, decorators=decorators,
+-        force_py3_semantics=s.context.language_level >= 3)
++        force_py3_semantics=s.context.language_level >= 3,
++        type_params=type_params)
+ 
+ 
+ @cython.cfunc
+@@ -4771,6 +4783,74 @@ def p_pattern_capture_target(s: PyrexScanner):
+     return target
+ 
+ 
++def p_type_params(s: PyrexScanner):
++    # For PEP-695 type parameters
++    pos = s.position()
++    s.expect('[')
++    type_params = []
++    while True:
++        is_star = False
++        is_starstar = False
++        if s.sy == '**':
++            is_starstar = True
++            s.next()
++        elif s.sy == '*':
++            is_star = True
++            s.next()
++        param_pos = s.position()
++        name = p_ident(s)
++        annotation = None
++        default_value = None
++        if s.sy == ":":
++            if is_star or is_starstar:
++                s.error(
++                    f"Cannot use bound or constraints with {'TypeVarTuple' if is_star else 'ParamSpec'}")
++            else:
++                s.next()
++                annotation = p_annotation(s)
++        if s.sy == '=':
++            s.next()
++            if is_star:
++                default_value = p_test_or_starred_expr(s)
++            else:
++                default_value = p_test(s)
++        param = Nodes.TypeParameterNode(
++            param_pos,
++            name=name, annotation=annotation, default_value=default_value,
++            is_star=is_star, is_starstar=is_starstar
++        )
++        type_params.append(param)
++        if s.sy == ',':
++            s.next()
++            if s.sy == ']':
++                s.next()
++                break
++        else:
++            s.expect(']')
++            break
++    return Nodes.TypeParameterListNode(
++        pos,
++        params=type_params
++    )
++
++
++def p_type_alias(s: PyrexScanner):
++    pos = s.position()
++    with tentatively_scan(s) as errors:
++        s.next()
++        name = p_ident(s)
++    if errors:
++        return None
++    type_params = None
++    if s.sy == '[':
++        type_params = p_type_params(s)
++    s.expect('=')
++    value = p_test(s)
++    return Nodes.TypeAliasNode(
++        pos,
++        name=name, type_params=type_params,
++        value = value)
++
+ 
+ #----------------------------------------------
+ #
+diff --git a/Cython/Compiler/Pipeline.py b/Cython/Compiler/Pipeline.py
+index bd2565c..10db6cd 100644
+--- a/Cython/Compiler/Pipeline.py
++++ b/Cython/Compiler/Pipeline.py
+@@ -165,6 +165,7 @@ def create_pipeline(context, mode, exclude_classes=()):
+     from .ParseTreeTransforms import CalculateQualifiedNamesTransform
+     from .TypeInference import MarkParallelAssignments, MarkOverflowingArithmetic
+     from .ParseTreeTransforms import AdjustDefByDirectives, AlignFunctionDefinitions, AutoCpdefFunctionDefinitions
++    from .ParseTreeTransforms import ExpandTypeParameters
+     from .ParseTreeTransforms import RemoveUnreachableCode, GilCheck, CoerceCppTemps
+     from .FlowControl import ControlFlowAnalysis
+     from .AnalysedTreeTransforms import AutoTestDictTransform
+@@ -204,6 +205,7 @@ def create_pipeline(context, mode, exclude_classes=()):
+         WithTransform(),
+         AdjustDefByDirectives(context),
+         _align_function_definitions,
++        ExpandTypeParameters(context),
+         MarkClosureVisitor(context),
+         AutoCpdefFunctionDefinitions(context),
+         RemoveUnreachableCode(context),
+diff --git a/Cython/Compiler/Symtab.py b/Cython/Compiler/Symtab.py
+index 38f070b..72fc814 100644
+--- a/Cython/Compiler/Symtab.py
++++ b/Cython/Compiler/Symtab.py
+@@ -32,6 +32,15 @@ def c_safe_identifier(cname):
+     return cname
+ 
+ 
++def mangle_private_name(class_name, name):
++    # a few utilitycode names need to specifically be ignored
++    if name and name.lower().startswith("__pyx_"):
++        return name
++    if name and name.startswith('__') and not name.endswith('__'):
++        name = EncodedString('_%s%s' % (class_name.lstrip('_'), name))
++    return name
++
++
+ def punycodify_name(cname, mangle_with=None):
+     # if passed the mangle_with should be a byte string
+     # modified from  PEP489
+@@ -387,6 +396,7 @@ class Scope:
+     is_c_class_scope = 0
+     is_closure_scope = 0
+     is_local_scope = False
++    is_annotation_scope = False
+     is_generator_expression_scope = 0
+     is_comprehension_scope = 0
+     is_passthrough = 0
+@@ -2050,6 +2060,11 @@ class ModuleScope(Scope):
+ class LocalScope(Scope):
+     is_local_scope = True
+ 
++    # In the annotation scope of a PEP 695 generic class,
++    # its private type parameter names are mangled with the class name.
++    private_names_class = None
++    private_names = ()
++
+     # Does the function have a 'with gil:' block?
+     has_with_gil_block = False
+ 
+@@ -2064,6 +2079,11 @@ class LocalScope(Scope):
+     def mangle(self, prefix, name):
+         return punycodify_name(prefix + name)
+ 
++    def mangle_class_private_name(self, name):
++        if self.private_names_class is not None:
++            return mangle_private_name(self.private_names_class, name) if name in self.private_names else name
++        return Scope.mangle_class_private_name(self, name)
++
+     def declare_arg(self, name, type, pos):
+         # Add an entry for an argument of a function.
+         name = self.mangle_class_private_name(name)
+@@ -2113,6 +2133,8 @@ class LocalScope(Scope):
+             entry = self.lookup(name)
+             if entry is None or not entry.from_closure:
+                 error(pos, "no binding for nonlocal '%s' found" % name)
++            elif entry.defining_entry.scope.is_annotation_scope:
++                error(pos, "nonlocal binding not allowed for type parameter '%s'" % name)
+ 
+     def _create_inner_entry_for_closure(self, name, entry):
+         entry.in_closure = True
+@@ -2183,6 +2205,21 @@ class ComprehensionScope(Scope):
+     def mangle(self, prefix, name):
+         return '%s%s' % (self.genexp_prefix, self.parent_scope.mangle(prefix, name))
+ 
++    def lookup(self, name):
++        entry = self.lookup_here(name)
++        if entry is not None:
++            return entry
++        outer_scope = self.outer_scope
++        while outer_scope.is_py_class_scope or outer_scope.is_c_class_scope:
++            outer_scope = outer_scope.outer_scope
++        entry = outer_scope.lookup(self.mangle_class_private_name(name))
++        if entry is None:
++            # Accept the original name like Scope.lookup() does.
++            entry = outer_scope.lookup(name)
++            if entry is not None and entry.is_pyglobal:
++                self._emit_class_private_warning(entry.pos, name)
++        return entry
++
+     def declare_var(self, name, type, pos,
+                     cname=None, visibility='private',
+                     api=False, in_pxd=False, is_cdef=True, pytyping_modifiers=None):
+@@ -2324,16 +2361,11 @@ class ClassScope(Scope):
+     scope_predefined_names = ['__module__', '__qualname__']
+ 
+     def mangle_class_private_name(self, name):
+-        # a few utilitycode names need to specifically be ignored
+-        if name and name.lower().startswith("__pyx_"):
+-            return name
+-        if name and name.startswith('__') and not name.endswith('__'):
+-            name = EncodedString('_%s%s' % (self.class_name.lstrip('_'), name))
+-        return name
++        return mangle_private_name(self.class_name, name)
+ 
+     def __init__(self, name, outer_scope):
+-        Scope.__init__(self, name, outer_scope, outer_scope)
+         self.class_name = name
++        Scope.__init__(self, name, outer_scope, outer_scope)
+         self.doc = None
+ 
+     def lookup(self, name):
+@@ -2388,6 +2420,8 @@ class PyClassScope(ClassScope):
+             entry = self.lookup(name)
+             if entry is None:
+                 error(pos, "no binding for nonlocal '%s' found" % name)
++            elif entry.defining_entry.scope.is_annotation_scope:
++                error(pos, "nonlocal binding not allowed for type parameter '%s'" % name)
+             else:
+                 # FIXME: this works, but it's unclear if it's the
+                 # right thing to do
+diff --git a/Cython/Compiler/Visitor.py b/Cython/Compiler/Visitor.py
+index 6856ba2..e23c92b 100644
+--- a/Cython/Compiler/Visitor.py
++++ b/Cython/Compiler/Visitor.py
+@@ -437,8 +437,13 @@ class EnvTransform(CythonTransform):
+         return node
+ 
+     def visit_ClassDefNode(self, node):
++        outer_attrs = [
++            attr for attr in ('bases', 'mkw', 'metaclass', 'class_result')
++            if attr in node.child_attrs
++        ]
++        self._process_children(node, attrs=outer_attrs)
+         self.enter_scope(node, node.scope)
+-        self._process_children(node)
++        self._process_children(node, attrs=None, exclude=outer_attrs)
+         self.exit_scope()
+         return node
+ 
+diff --git a/Cython/Shadow.py b/Cython/Shadow.py
+index f925995..6be71d5 100644
+--- a/Cython/Shadow.py
++++ b/Cython/Shadow.py
+@@ -225,6 +225,10 @@ class warn:
+     def multiple_declarators(val: bool) -> _Decorator:
+         return _EmptyDecoratorAndManager()
+ 
++    @staticmethod
++    def pep695(val: bool) -> _Decorator:
++        return _EmptyDecoratorAndManager()
++
+ 
+ _cython_inline = None
+ @overload
+diff --git a/Cython/TestUtils.py b/Cython/TestUtils.py
+index 3501c8c..f3d280c 100644
+--- a/Cython/TestUtils.py
++++ b/Cython/TestUtils.py
+@@ -461,6 +461,9 @@ def parse_python_code(code):
+     post_parse.visit_ModuleNode(DummyModuleNode())  # just enough to get scope variables set up
+     # all the errors we care about are in the parsing or postparse stage
+     try:
++        post_parse = PostParse(context)
++        post_parse.scope_type = "module"
++        post_parse.scope_node = None
+         with Errors.local_errors() as errors:
+             result = TreeFragment(code, pipeline=[post_parse])
+             result = result.substitute()
+diff --git a/Cython/Utility/CythonFunction.c b/Cython/Utility/CythonFunction.c
+index da7b3b4..18ccad9 100644
+--- a/Cython/Utility/CythonFunction.c
++++ b/Cython/Utility/CythonFunction.c
+@@ -639,7 +639,7 @@ __Pyx_CyFunction_set_annotate_in_dict_if_exists(PyObject *op_in, PyObject *value
+ }
+ 
+ static int
+-__Pyx_CyFunction_set_annotate_in_dict(PyObject *op_in, PyObject *value) {
++__Pyx_CyFunction_set_in_dict(PyObject *op_in, PyObject *name, PyObject *value) {
+     PyObject *dict;
+     int result;
+ #if CYTHON_COMPILING_IN_LIMITED_API && __PYX_LIMITED_VERSION_HEX < 0x030A0000
+@@ -648,11 +648,34 @@ __Pyx_CyFunction_set_annotate_in_dict(PyObject *op_in, PyObject *value) {
+     dict = PyObject_GenericGetDict(op_in, NULL);
+ #endif
+     if (unlikely(!dict)) return -1;
+-    result = PyDict_SetItem(dict, PYIDENT("__annotate__"), value);
++    result = PyDict_SetItem(dict, name, value);
+     Py_DECREF(dict);
+     return result;
+ }
+ 
++#if PY_VERSION_HEX >= 0x030C0000 || CYTHON_COMPILING_IN_LIMITED_API
++static PyObject *
++__Pyx_CyFunction_get_type_params(PyObject *op, void *context) {
++    PyObject *dict, *result = NULL;
++    CYTHON_UNUSED_VAR(context);
++    if (__Pyx_CyFunction_get_dict_if_exists(op, &dict)) {
++        if (unlikely(__Pyx_PyDict_GetItemRef(dict, PYIDENT("__type_params__"), &result) < 0)) return NULL;
++    }
++    // like Python functions, a function without PEP 695 type parameters has an empty tuple
++    return result ? result : PyTuple_New(0);
++}
++
++static int
++__Pyx_CyFunction_set_type_params(PyObject *op, PyObject *value, void *context) {
++    CYTHON_UNUSED_VAR(context);
++    if (unlikely(value == NULL || !PyTuple_Check(value))) {
++        PyErr_SetString(PyExc_TypeError, "__type_params__ must be set to a tuple");
++        return -1;
++    }
++    return __Pyx_CyFunction_set_in_dict(op, PYIDENT("__type_params__"), value);
++}
++#endif
++
+ static PyObject *
+ __Pyx_CyFunction_get_annotations_locked(__pyx_CyFunctionObject *op) {
+     PyObject* result = op->func_annotations;
+@@ -762,7 +785,7 @@ __Pyx_CyFunction_set_annotate(PyObject *op_in, PyObject* value, void *context) {
+         Py_CLEAR(op->func_annotations);
+         __Pyx_END_CRITICAL_SECTION();
+     }
+-    return __Pyx_CyFunction_set_annotate_in_dict(op_in, value);
++    return __Pyx_CyFunction_set_in_dict(op_in, PYIDENT("__annotate__"), value);
+ }
+ 
+ #if __PYX_LIMITED_VERSION_HEX < 0x030B0000
+@@ -917,6 +940,9 @@ static PyGetSetDef __pyx_CyFunction_getsets[] = {
+     {"__kwdefaults__", (getter)__Pyx_CyFunction_get_kwdefaults, (setter)__Pyx_CyFunction_set_kwdefaults, 0, 0},
+     {"__annotations__", (getter)__Pyx_CyFunction_get_annotations, (setter)__Pyx_CyFunction_set_annotations, 0, 0},
+     {"__annotate__", (getter)__Pyx_CyFunction_get_annotate, (setter)__Pyx_CyFunction_set_annotate, 0, 0},
++#if PY_VERSION_HEX >= 0x030C0000 || CYTHON_COMPILING_IN_LIMITED_API
++    {"__type_params__", (getter)__Pyx_CyFunction_get_type_params, (setter)__Pyx_CyFunction_set_type_params, 0, 0},
++#endif
+ #if __PYX_LIMITED_VERSION_HEX < 0x030B0000
+     {"_is_coroutine", (getter)__Pyx_CyFunction_get_is_coroutine, 0, 0, 0},
+ #endif
+diff --git a/Cython/Utility/TypeParameters.c b/Cython/Utility/TypeParameters.c
+new file mode 100644
+index 0000000..e202909
+--- /dev/null
++++ b/Cython/Utility/TypeParameters.c
+@@ -0,0 +1,123 @@
++/////////////// CompileTypeParameters.proto ///////////////
++
++static PyObject *__Pyx_CompileTypeParameters(const char *source, int has_defaults); /*proto*/
++
++/////////////// CompileTypeParameters ///////////////
++
++// CPython creates the type parameters and type aliases from a short generated source.
++// This keeps their bounds, constraints, defaults and values lazily evaluated, which
++// no public C-API supports.  The source is compiled once, when the module is imported.
++static PyObject *__Pyx_CompileTypeParameters(const char *source, int has_defaults) {
++#if __PYX_LIMITED_VERSION_HEX < 0x030D0000
++    unsigned long runtime_version = __Pyx_get_runtime_version();
++    if (unlikely(runtime_version < 0x030C0000)) {
++        PyErr_SetString(PyExc_RuntimeError, "Type parameters and type aliases require Python 3.12 or later");
++        return NULL;
++    }
++    if (unlikely(has_defaults && runtime_version < 0x030D0000)) {
++        PyErr_SetString(PyExc_RuntimeError, "Type parameter defaults require Python 3.13 or later");
++        return NULL;
++    }
++#else
++    CYTHON_UNUSED_VAR(has_defaults);
++#endif
++    return Py_CompileString(source, "<type parameters>", Py_file_input);
++}
++
++/////////////// CreateTypeParameters.proto ///////////////
++
++static PyObject *__Pyx_CreateTypeParameters(PyObject *code, PyObject *evaluators); /*proto*/
++
++/////////////// CreateTypeParameters ///////////////
++//@requires: Builtins.c::PyExec
++
++// Runs the code from __Pyx_CompileTypeParameters().  It calls the functions in
++// '_pyx_evaluators' and stores what it created in the global '_pyx_result'.
++// The lazy evaluators keep the globals alive, so the result must not stay in them.
++static PyObject *__Pyx_CreateTypeParameters(PyObject *code, PyObject *evaluators) {
++    PyObject *globals = NULL, *locals = NULL, *name = NULL, *result = NULL;
++    int found;
++    globals = PyDict_New();
++    if (unlikely(!globals)) goto bad;
++    locals = PyDict_New();
++    if (unlikely(!locals)) goto bad;
++    if (unlikely(PyDict_SetItem(globals, PYIDENT("_pyx_evaluators"), evaluators) < 0)) goto bad;
++    // The '__name__' gives type aliases their '__module__'.
++    if (unlikely(__Pyx_PyDict_GetItemRef(NAMED_CGLOBAL(moddict_cname), PYIDENT("__name__"), &name) < 0)) goto bad;
++    if (name && unlikely(PyDict_SetItem(globals, PYIDENT("__name__"), name) < 0)) goto bad;
++    result = __Pyx_PyExec3(code, globals, locals);
++    if (unlikely(!result)) goto bad;
++    Py_DECREF(result);
++    result = NULL;
++    found = __Pyx_PyDict_GetItemRef(globals, PYIDENT("_pyx_result"), &result);
++    if (unlikely(found <= 0)) {
++        if (found == 0) {
++            PyErr_SetObject(PyExc_KeyError, PYIDENT("_pyx_result"));
++        }
++        goto bad;
++    }
++    if (unlikely(PyDict_DelItem(globals, PYIDENT("_pyx_result")) < 0)) {
++        Py_CLEAR(result);
++    }
++bad:
++    Py_XDECREF(name);
++    Py_XDECREF(locals);
++    Py_XDECREF(globals);
++    return result;
++}
++
++/////////////// NewClassDictCell.proto ///////////////
++
++static PyObject *__Pyx_NewClassDictCell(PyObject *class_namespace); /*proto*/
++
++/////////////// NewClassDictCell ///////////////
++
++// The '__classdictcell__' of a class body (PEP 695).
++static PyObject *__Pyx_NewClassDictCell(PyObject *class_namespace) {
++#if CYTHON_COMPILING_IN_CPYTHON
++    return PyCell_New(class_namespace);
++#else
++    PyObject *types, *cell_type, *cell;
++    types = PyImport_ImportModule("types");
++    if (unlikely(!types)) return NULL;
++    cell_type = PyObject_GetAttrString(types, "CellType");
++    Py_DECREF(types);
++    if (unlikely(!cell_type)) return NULL;
++    cell = PyObject_CallFunctionObjArgs(cell_type, class_namespace, NULL);
++    Py_DECREF(cell_type);
++    return cell;
++#endif
++}
++
++/////////////// LookupClassDictCell.proto ///////////////
++
++static PyObject *__Pyx_LookupClassDictCell(PyObject *cell, PyObject *name); /*proto*/
++
++/////////////// LookupClassDictCell ///////////////
++
++// The cell holds the class namespace while the class body runs, and the dict
++// of the class after type.__new__() replaced it (PEP 695 '__classdictcell__').
++// Returns NULL without an exception if the name is not in it.
++static PyObject *__Pyx_LookupClassDictCell(PyObject *cell, PyObject *name) {
++    PyObject *result, *class_dict = PyObject_GetAttr(cell, PYIDENT("cell_contents"));
++    if (unlikely(!class_dict)) return NULL;
++    result = PyObject_GetItem(class_dict, name);
++    Py_DECREF(class_dict);
++    if (!result && PyErr_ExceptionMatches(PyExc_KeyError)) PyErr_Clear();
++    return result;
++}
++
++/////////////// GetNameInClassDictCell.proto ///////////////
++
++static PyObject *__Pyx_GetNameInClassDictCell(PyObject *cell, PyObject *name); /*proto*/
++
++/////////////// GetNameInClassDictCell ///////////////
++//@requires: LookupClassDictCell
++//@requires: ObjectHandling.c::GetModuleGlobalName
++
++static PyObject *__Pyx_GetNameInClassDictCell(PyObject *cell, PyObject *name) {
++    PyObject *result = __Pyx_LookupClassDictCell(cell, name);
++    if (result || PyErr_Occurred()) return result;
++    __Pyx_GetModuleGlobalNameUncached(result, name);
++    return result;
++}
