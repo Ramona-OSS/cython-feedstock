@@ -11,7 +11,7 @@ c_stdlib_version:
 channel_sources:
 - conda-forge
 channel_targets:
-- conda-forge main
+- ramonaoptics main
 cxx_compiler:
 - clangxx
 cxx_compiler_version:
@@ -19,19 +19,19 @@ cxx_compiler_version:
 is_freethreading:
 - false
 is_python_min:
-- true
+- false
 macos_machine:
-- x86_64-apple-darwin13.4.0
+- arm64-apple-darwin20.0.0
 pin_run_as_build:
   python:
     min_pin: x.x
     max_pin: x.x
 python:
-- 3.11.* *_cpython
+- 3.14.* *_cp314
 python_min:
 - '3.11'
 target_platform:
-- osx-64
+- osx-arm64
 use_noarch:
 - 'False'
 zip_keys:

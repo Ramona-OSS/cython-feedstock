@@ -7,13 +7,13 @@ c_stdlib:
 channel_sources:
 - conda-forge
 channel_targets:
-- conda-forge main
+- ramonaoptics main
 cxx_compiler:
 - vs
 cxx_compiler_version:
 - '2022'
 is_freethreading:
-- true
+- false
 is_python_min:
 - false
 pin_run_as_build:
@@ -21,7 +21,7 @@ pin_run_as_build:
     min_pin: x.x
     max_pin: x.x
 python:
-- 3.14.* *_cp314t
+- 3.14.* *_cp314
 python_min:
 - '3.11'
 target_platform:
