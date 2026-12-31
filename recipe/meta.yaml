@@ -1,5 +1,5 @@
 {% set version = "3.3.2" %}
-{% set build_number = 1 %}
+{% set build_number = 2 %}
 {% if use_noarch == "True" %}
 {%   set build_num = build_number + 100 %}
 {% endif %}
@@ -14,6 +14,7 @@ source:
   sha256: cb33c0a2a163cf95e30fcaeb4956fc155f7138423c6888ea439c0c587a8f3af1
   patches:
     - pep695-type-parameters.patch
+    - starred-items.patch
 
 build:
   number: {{ build_number }}
@@ -63,11 +64,15 @@ test:
   commands:
     - cython --version
     - cython -3 pep695.py
+    - cython -3 starred_items.py
     - cythonize -3 -i pep695.py  # [linux]
     - python -c "import pep695"  # [linux]
+    - cythonize -3 -i starred_items.py  # [linux]
+    - python -c "import starred_items"  # [linux]
   files:
     - fib.pyx
     - pep695.py
+    - starred_items.py
 
 about:
   home: http://www.cython.org/
